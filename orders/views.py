@@ -1,3 +1,4 @@
+from decimal import Decimal, ROUND_HALF_UP
 from django.contrib import messages
 from django.core.cache import cache
 from django.core.mail import EmailMultiAlternatives
@@ -7,6 +8,7 @@ from django.shortcuts import redirect, render
 from django.template.loader import render_to_string
 from django.utils.html import strip_tags
 from cart.cart import Cart
+from catalog.models import Product
 from orders.forms import CheckoutForm, CouponApplyForm
 from .models import Coupon, Order, OrderItem
 
@@ -17,6 +19,23 @@ def _invalidate_catalog_cache():
         cache.delete('catalog_featured_products')
     except Exception:
         pass
+
+
+def _calculate_server_totals(cart, applied_coupon):
+    subtotal = Decimal('0.00')
+    for item in cart:
+        fresh_price = Decimal(str(item['product'].price))
+        qty = int(item['quantity'])
+        subtotal += fresh_price * qty
+
+    discount = Decimal('0.00')
+    if applied_coupon and applied_coupon.is_valid():
+        raw_discount = (subtotal * Decimal(applied_coupon.discount)) / Decimal('100')
+        discount = raw_discount.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+        discount = min(discount, subtotal)
+
+    final_total = subtotal - discount
+    return subtotal, discount, final_total
 
 
 def apply_coupon(request):
@@ -50,21 +69,18 @@ def checkout_view(request):
 
     coupon_id = request.session.get('coupon_id')
     applied_coupon = None
-    discount = 0
-    subtotal = cart.get_total_price()
 
     if coupon_id:
         try:
-            applied_coupon = Coupon.objects.get(id=coupon_id)
-            if applied_coupon.is_valid():
-                discount = (subtotal * applied_coupon.discount) / 100
+            candidate = Coupon.objects.get(id=coupon_id)
+            if candidate.is_valid():
+                applied_coupon = candidate
             else:
                 request.session['coupon_id'] = None
-                applied_coupon = None
         except Coupon.DoesNotExist:
             request.session['coupon_id'] = None
 
-    final_total = subtotal - discount
+    subtotal, discount, final_total = _calculate_server_totals(cart, applied_coupon)
 
     if request.method == 'POST':
         form = CheckoutForm(request.POST)
@@ -87,11 +103,13 @@ def checkout_view(request):
                 status='new',
             )
 
-            for item in cart:
-                product = item['product']
-                quantity = item['quantity']
+            server_subtotal = Decimal('0.00')
 
-                if product.stock_quantity < quantity:
+            for item in cart:
+                product = Product.objects.select_for_update().get(pk=item['product'].pk)
+                quantity = int(item['quantity'])
+
+                if quantity < 1 or product.stock_quantity < quantity:
                     transaction.set_rollback(True)
                     form.add_error(
                         None,
@@ -106,6 +124,9 @@ def checkout_view(request):
                         'final_total': final_total,
                     })
 
+                server_price = Decimal(str(product.price))
+                server_subtotal += server_price * quantity
+
                 product.stock_quantity = F('stock_quantity') - quantity
                 product.save(update_fields=['stock_quantity'])
                 product.refresh_from_db(fields=['stock_quantity'])
@@ -117,11 +138,17 @@ def checkout_view(request):
                 OrderItem.objects.create(
                     order=order,
                     product=product,
-                    price=product.price,
+                    price=server_price,
                     quantity=quantity,
                 )
 
             if applied_coupon:
+                server_discount = (
+                    (server_subtotal * Decimal(applied_coupon.discount)) / Decimal('100')
+                ).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+                order.discount_amount = min(server_discount, server_subtotal)
+                order.save(update_fields=['discount_amount'])
+
                 applied_coupon.used_count = F('used_count') + 1
                 applied_coupon.save(update_fields=['used_count'])
                 applied_coupon.refresh_from_db(fields=['used_count'])
