@@ -235,3 +235,21 @@ if not DEBUG and USE_HTTPS:
     SECURE_HSTS_PRELOAD = True
 
 DEFAULT_FROM_EMAIL = 'noreply@fashionstore.com'
+
+
+LOGGING = {
+    'version': 1,
+    'disable_existing_loggers': False,
+    'handlers': {
+        'console': {
+            'class': 'logging.StreamHandler',
+        },
+    },
+    'loggers': {
+        'django.request': {
+            'handlers': ['console'],
+            'level': 'ERROR',
+            'propagate': False,
+        },
+    },
+}
